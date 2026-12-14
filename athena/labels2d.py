@@ -8,6 +8,8 @@ os.environ.setdefault('ABSL_MIN_LOG_LEVEL', '2')
 
 import glob
 import json
+from math import ceil
+from queue import Empty
 import time
 import threading
 import tkinter as tk
@@ -1930,6 +1932,18 @@ def run_hybrid(input_streams, gui_options, cam_mats_intrinsic, cam_dist_coeffs, 
         )
 
 
+def _format_processing_eta(elapsed, progress):
+    """Estimate remaining time from elapsed seconds and overall percent done."""
+    if progress <= 0:
+        return "--:--"
+    if progress >= 100:
+        return "Finalizing..."
+    remaining = ceil(elapsed * (100 - progress) / progress)
+    hours, remainder = divmod(remaining, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
+
+
 def main(gui_options_json):
     # Set the multiprocessing start method to 'spawn'
     set_start_method('spawn', force=True)
@@ -1953,7 +1967,7 @@ def main(gui_options_json):
     position_y = (screen_height - window_height) // 2
     progress_root.geometry(f'{window_width}x{window_height}+{position_x}+{position_y}')
 
-    # Add progress bar and FPS label to progress_root
+    # Add progress bar and status label to progress_root
     progress_var = tk.DoubleVar()
     progress_bar = ttk.Progressbar(
         progress_root,
@@ -1964,58 +1978,53 @@ def main(gui_options_json):
     )
     progress_bar.pack(pady=10, padx=10, fill=tk.X)
 
-    fps_value = tk.DoubleVar()
-    fps_label = tk.Label(progress_root, text="Avg FPS: 0")
-    fps_label.pack(pady=5)
+    status_label = tk.Label(progress_root, text="Avg FPS: 0.00  |  ETA: --:--")
+    status_label.pack(pady=5)
 
-    # Create a Manager for shared objects
+    # Keep display state in the UI thread. Workers send trial and camera updates.
     manager = Manager()
     progress_queue = manager.Queue()
-    cam_progress = manager.dict()  # For tracking progress per camera
-    cam_fps = manager.dict()       # For tracking FPS per camera
+    total_trials = len(idfolders)
+    completed_trials = 0
+    cam_progress = {}
+    cam_fps = {}
+    started_at = time.monotonic()
 
     def update_progress():
-        """
-        Updates the progress bar and FPS label based on messages from the progress queue.
-        """
-        try:
-            # Try to get messages from the queue without blocking
-            while not progress_queue.empty():
-                progress = progress_queue.get_nowait()
-                if 'progress' in progress and 'cam' in progress:
-                    cam = progress['cam']
-                    cam_progress[cam] = progress['progress']
-                    # Calculate total progress
-                    total_progress = sum(cam_progress.values()) / (len(cam_progress) * 100) * 100
-                    progress_var.set(total_progress)
-                    progress_bar["value"] = progress_var.get()
-                if 'fps' in progress and 'cam' in progress:
-                    cam = progress['cam']
-                    fps = progress['fps']
-                    cam_fps[cam] = fps
-                    # Calculate average FPS
-                    avg_fps = sum(cam_fps.values()) / len(cam_fps)
-                    fps_value.set(avg_fps)
-                    fps_label.config(text=f"Avg FPS: {fps_value.get():.2f}")
-                if 'done' in progress:
-                    if progress.get('cam') is not None:
-                        cam = progress['cam']
-                        cam_progress[cam] = 100
-                    else:
-                        fps_label.config(text="Processing Complete")
-                        # Instead of quitting immediately, set a flag
-                        update_progress.processing_done = True
-        except Exception as e:
-            print(f"Error in update_progress: {e}")
-        if not update_progress.processing_done or not progress_queue.empty():
-            # Schedule the function to run again after 100 milliseconds
-            progress_root.after(100, update_progress)
-        else:
-            # All processing is done, and the queue is empty; now we can quit
-            progress_root.quit()
+        nonlocal completed_trials, cam_progress, cam_fps
 
-    # Initialize the processing_done flag
-    update_progress.processing_done = False
+        while True:
+            try:
+                message = progress_queue.get_nowait()
+            except Empty:
+                break
+            if 'camera_count' in message:
+                cams = range(message['camera_count'])
+                cam_progress = dict.fromkeys(cams, 0.0)
+                cam_fps = dict.fromkeys(cams, 0.0)
+            elif message.get('trial_done'):
+                completed_trials += 1
+                cam_progress.clear()
+            elif (cam := message.get('cam')) is not None:
+                if 'progress' in message:
+                    cam_progress[cam] = message['progress']
+                if 'fps' in message:
+                    cam_fps[cam] = message['fps']
+                if message.get('done'):
+                    cam_progress[cam] = 100.0
+            elif message.get('done'):
+                progress_var.set(100)
+                status_label.config(text="Processing Complete")
+                progress_root.quit()
+                return
+
+        trial_progress = sum(cam_progress.values()) / len(cam_progress) if cam_progress else 0.0
+        overall_progress = (100 * completed_trials + trial_progress) / total_trials if total_trials else 0.0
+        avg_fps = sum(cam_fps.values()) / len(cam_fps) if cam_fps else 0.0
+        eta = _format_processing_eta(time.monotonic() - started_at, overall_progress)
+        progress_var.set(overall_progress)
+        status_label.config(text=f"Avg FPS: {avg_fps:.2f}  |  ETA: {eta}")
+        progress_root.after(100, update_progress)
 
     def process_videos():
         """
@@ -2044,9 +2053,6 @@ def main(gui_options_json):
             calfiles = sorted(glob.glob(os.path.join(main_folder, 'calibration', calfileext)))
             cam_mats_extrinsic, cam_mats_intrinsic, cam_dist_coeffs = read_calibration(calfiles, calfileext)
 
-            total_trials = len(trialfolders)
-            processed_trials = 0
-
             for trial in trialfolders:
                 trialname = os.path.basename(trial)
                 print(f"Processing trial: {trialname}")
@@ -2073,10 +2079,7 @@ def main(gui_options_json):
                     for cam in range(ncams):
                         os.makedirs(os.path.join(outdir_images_trial, f'cam{cam}'), exist_ok=True)
 
-                # Initialize cam_progress and cam_fps for each camera
-                for cam in range(ncams):
-                    cam_progress[cam] = 0.0
-                    cam_fps[cam] = 0.0
+                progress_queue.put({'camera_count': ncams})
 
                 # Dispatch to appropriate backend
                 hand_backend = gui_options.get('hand_backend', 'mediapipe')
@@ -2125,10 +2128,7 @@ def main(gui_options_json):
                             video_name=f'cam{cam}_{video_suffix}.mp4'
                         )
 
-                # Update progress per trial
-                processed_trials += 1
-                total_progress = (processed_trials / total_trials) * 100
-                progress_queue.put({'progress': total_progress})
+                progress_queue.put({'trial_done': True})
 
             # When done, put 'done' in the queue
             print("Processing complete, putting 'done' into queue")
