@@ -824,6 +824,71 @@ def _visualize_3d_mesh(p3ds, vertices_left, vertices_right, faces,
             cv.waitKey(10)
 
 
+def _load_camera_calibration(main_folder):
+    """Read the session calibration in ATHENA's camera order."""
+    for extension in ('*.yaml', '*.toml'):
+        files = sorted(glob.glob(os.path.join(main_folder, 'calibration', extension)))
+        if files:
+            extrinsics, intrinsics, distortion = read_calibration(files, extension)
+            return np.asarray(extrinsics), intrinsics, distortion, extension
+    raise FileNotFoundError(f"No YAML or TOML calibration found in {os.path.join(main_folder, 'calibration')}.")
+
+
+def _recording_videos(main_folder, recording):
+    video_dir = os.path.join(main_folder, 'videos', recording)
+    return sorted(glob.glob(os.path.join(video_dir, '*.avi')) + glob.glob(os.path.join(video_dir, '*.mp4')))
+
+
+def _camera_image_sizes(videos, ncams, recording):
+    if len(videos) != ncams:
+        raise ValueError(f"{recording}: expected {ncams} camera videos, found {len(videos)}.")
+    sizes = []
+    for video in videos:
+        with av.open(video) as container:
+            stream = container.streams.video[0].codec_context
+            sizes.append((stream.width, stream.height))
+    return sizes
+
+
+def _camera_landmark_dirs(trial, ncams, *, numbered):
+    if numbered:
+        # ATHENA numbers detection folders in video order: cam10 follows cam9.
+        camera_dirs = [os.path.join(trial, f'cam{cam}') for cam in range(ncams)]
+        if all(os.path.isdir(path) for path in camera_dirs):
+            return camera_dirs
+    camera_dirs = sorted(path for path in glob.glob(os.path.join(trial, '*')) if os.path.isdir(path))
+    if len(camera_dirs) < ncams:
+        raise FileNotFoundError(f"{trial}: expected detections for {ncams} cameras, found {len(camera_dirs)}.")
+    return camera_dirs[:ncams]
+
+
+def _load_body_and_hands(camera_dirs):
+    """Load pixel coordinates in the order body, right hand, left hand."""
+    parts = []
+    for part in ('body', 'right', 'left'):
+        views = []
+        for directory in camera_dirs:
+            paths = glob.glob(os.path.join(directory, f'*2Dlandmarks_{part}.npy'))
+            if not paths:
+                raise FileNotFoundError(f"{directory}: missing saved {part} landmarks.")
+            views.append(np.load(paths[0])[:, :, :2].astype(float))
+        parts.append(np.stack(views))
+    return np.concatenate(parts, axis=2)
+
+
+def _triangulation_coordinates(landmarks, intrinsics):
+    """Convert saved pixels into the two coordinate spaces used by the backends."""
+    pixels = landmarks.reshape(len(intrinsics), -1, 2).copy()
+    pixels[(pixels == -1).all(axis=-1)] = np.nan
+    normalized = np.empty_like(pixels)
+    for cam, intrinsic in enumerate(intrinsics):
+        # Extraction already corrected lens distortion in these frames.
+        normalized[cam] = _undistort_points(
+            pixels[cam].astype(float), intrinsic, np.zeros(5),
+        ).reshape(-1, 2)
+    return normalized, pixels
+
+
 def main(gui_options_json):
     """Run the full triangulation and refinement pipeline.
 
@@ -846,15 +911,8 @@ def main(gui_options_json):
     main_folder = gui_options['main_folder']
     trials = sorted([os.path.join(main_folder, 'landmarks', os.path.basename(f)) for f in idfolders])
 
-    # Camera calibration
-    if glob.glob(os.path.join(main_folder, 'calibration', '*.yaml')):
-        calfileext = '*.yaml'
-    elif glob.glob(os.path.join(main_folder, 'calibration', '*.toml')):
-        calfileext = '*.toml'
-    calfiles = sorted(glob.glob(os.path.join(main_folder, 'calibration', calfileext)))
-    cam_mats_extrinsic, cam_mats_intrinsic, cam_dist_coeffs = read_calibration(calfiles, calfileext)
-    cam_mats_extrinsic = np.array(cam_mats_extrinsic)
-    ncams = cam_mats_extrinsic.shape[0]
+    cam_mats_extrinsic, cam_mats_intrinsic, cam_dist_coeffs, calfileext = _load_camera_calibration(main_folder)
+    ncams = len(cam_mats_extrinsic)
 
     # Output directories
     outdir_images_refined = os.path.join(main_folder, 'imagesrefined')
@@ -871,35 +929,13 @@ def main(gui_options_json):
     for trial in tqdm(trials):
         trialname = os.path.basename(trial)
         print(f"Processing trial: {trialname}")
-        vidnames = sorted(glob.glob(os.path.join(main_folder, 'videos', trialname, '*.avi')) + glob.glob(os.path.join(main_folder, 'videos', trialname, '*.mp4')))
+        vidnames = _recording_videos(main_folder, trialname)
         backend_options = {}
         if not is_stock:
-            if len(vidnames) != ncams:
-                raise ValueError(f"{trialname}: expected {ncams} camera videos, found {len(vidnames)}.")
-            image_sizes = []
-            for video in vidnames:
-                with av.open(video) as container:
-                    stream = container.streams.video[0].codec_context
-                    image_sizes.append((stream.width, stream.height))
-            backend_options['image_sizes'] = image_sizes
+            backend_options['image_sizes'] = _camera_image_sizes(vidnames, ncams, trialname)
 
-        # Load keypoint data
-        data_2d_right = []
-        data_2d_left = []
-        data_2d_body = []
-        landmarkfiles = sorted([d for d in glob.glob(trial + '/*') if os.path.isdir(d)])
-        if not is_stock:
-            # ATHENA numbers detection folders in video order: cam10 follows cam9.
-            camera_dirs = [os.path.join(trial, f'cam{cam}') for cam in range(ncams)]
-            if all(os.path.isdir(path) for path in camera_dirs):
-                landmarkfiles = camera_dirs
-        for cam in range(ncams):
-            data_2d_right.append(np.load(glob.glob(landmarkfiles[cam] + '/*2Dlandmarks_right.npy')[0]).astype(float))
-            data_2d_left.append(np.load(glob.glob(landmarkfiles[cam] + '/*2Dlandmarks_left.npy')[0]).astype(float))
-            data_2d_body.append(np.load(glob.glob(landmarkfiles[cam] + '/*2Dlandmarks_body.npy')[0]).astype(float))
-        data_2d_right = np.stack(data_2d_right)
-        data_2d_left = np.stack(data_2d_left)
-        data_2d_body = np.stack(data_2d_body)
+        landmarkfiles = _camera_landmark_dirs(trial, ncams, numbered=not is_stock)
+        data_2d_combined = _load_body_and_hands(landmarkfiles)
 
         # Check for face landmark data (auto-detect, independent of GUI flag)
         has_face_data = True
@@ -923,11 +959,8 @@ def main(gui_options_json):
             print('  No face landmark data found. '
                   'Enable "Include Face Mesh" during 2D detection to add face tracking.')
 
-        # Combine 2D coordinate data (x, y only)
-        parts = [data_2d_body[:, :, :, :2], data_2d_right[:, :, :, :2], data_2d_left[:, :, :, :2]]
         if data_2d_face is not None:
-            parts.append(data_2d_face[:, :, :, :2])
-        data_2d_combined = np.concatenate(parts, axis=2)
+            data_2d_combined = np.concatenate((data_2d_combined, data_2d_face[:, :, :, :2]), axis=2)
 
         # Video parameters
         nframes = data_2d_combined.shape[1]
@@ -996,25 +1029,7 @@ def main(gui_options_json):
             verts_2d_right=mesh_v2d_right,
         )
 
-        data_2d = data_2d.reshape((ncams, -1, 2))
-
-        if ncams != data_2d.shape[0]:
-            raise ValueError('Number of cameras in calibration parameters does not match 2D data.')
-
-        nancondition = (data_2d[:, :, 0] == -1) & (data_2d[:, :, 1] == -1)
-        data_2d[nancondition, :] = np.nan
-
-        # Keep pixel-space copy for reprojection-error filtering
-        data_2d_px = data_2d.copy()  # (ncams, nframes*nlandmarks, 2) with NaN
-
-        # Undistort 2D points
-        data_2d_undistort = np.empty(data_2d.shape)
-        for cam in range(ncams):
-            data_2d_undistort[cam] = _undistort_points(
-                data_2d[cam].astype(float),
-                cam_mats_intrinsic[cam],
-                np.array([0, 0, 0, 0, 0])
-            ).reshape(len(data_2d[cam]), 2)
+        data_2d_undistort, data_2d_px = _triangulation_coordinates(data_2d, cam_mats_intrinsic)
 
         data3d = triangulate(
             data_2d_undistort, data_2d_px,

@@ -23,3 +23,13 @@ Choose **LO-RANSAC** (PyCOLMAP 3.13.0) or **MSAC** (Anipose PyTorch 1.1.0) in **
 1. Open a session folder containing `videos/<recording>/` and `calibration/`. Use one synchronized video per camera and matching JARVIS YAML files or an Anipose TOML. See [sampledata/](sampledata/).
 2. Run **2D Extraction** once. For subsequent runs on the same detections, turn it off and run **Triangulation and Refinement**.
 3. Find the 3D landmarks and refined 2D reprojections in `landmarks/<recording>/`. LO-RANSAC and MSAC add `_ransac` or `_msac` after the recording name and append the same suffix to the overlay directories.
+
+## Compare triangulators
+
+After 2D extraction, run all three triangulators on the same saved hand detections:
+
+```sh
+uv run --locked --extra ransac --extra msac athena-compare path/to/session recording
+```
+
+Keep the original camera videos in the session so the CLI can read their dimensions. The table shows hand landmark coverage before smoothing, backend runtime, and median and 90th-percentile reprojection error on the same input observations for all three methods. Reprojection here measures fit to the saved detections. Add `--output path/to/new-comparison` to save `summary.csv` and raw XYZ arrays ordered as frames × 42 hand landmarks (right, then left) × 3.

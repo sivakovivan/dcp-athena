@@ -57,6 +57,7 @@ version = {attr = "athena.__version__"}
 
 [project.scripts]
 athena = "athena.athena:main"
+athena-compare = "athena.compare:main"
 athena-montage = "athena.montage:main"
 
 [tool.setuptools.packages.find]
