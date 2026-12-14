@@ -28,7 +28,7 @@ dependencies = [
     "tqdm",
     "scipy",
     "toml",
-    "moviepy",
+    "moviepy<2",  # athena-montage uses the MoviePy 1.x API.
     "opencv-python",
 ]
 
@@ -47,6 +47,10 @@ hamer = [
     "chumpy",
     "webdataset",
 ]
+
+[tool.uv.extra-build-dependencies]
+# Chumpy imports pip during build metadata generation.
+chumpy = ["pip"]
 
 [tool.setuptools.dynamic]
 version = {attr = "athena.__version__"}
