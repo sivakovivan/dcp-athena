@@ -53,8 +53,9 @@ version = {attr = "athena.__version__"}
 athena = "athena.athena:main"
 athena-montage = "athena.montage:main"
 
-[tool.setuptools]
-packages = ["athena"]
+[tool.setuptools.packages.find]
+include = ["athena", "athena.*"]
+namespaces = false
 
 [project.urls]
 "GitHub" = "https://github.com/neural-control-and-computation-lab/athena"

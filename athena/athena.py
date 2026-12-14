@@ -2,11 +2,12 @@ import json
 import os
 import glob
 import tkinter as tk
-from tkinter import filedialog, messagebox, Listbox, MULTIPLE, Toplevel, Scrollbar
+from tkinter import filedialog, messagebox, Listbox, MULTIPLE, Toplevel, Scrollbar, ttk
 from pathlib import Path
 import sys
 import importlib.resources as resources
 import toml
+from athena.algorithms import DEFAULT_TRIANGULATION_METHOD, TRIANGULATORS
 
 package_name = 'athena'
 
@@ -136,6 +137,7 @@ def select_folder_and_options(root):
         gui_options['hand_confidence'] = slider_handconf.get()
         gui_options['pose_confidence'] = slider_poseconf.get()
         gui_options['run_triangulation'] = var_triangulation.get()
+        gui_options['triangulation_method'] = var_triangulation_method.get().lower()
         gui_options['save_images_triangulation'] = var_save_images_triangulation.get()
         gui_options['save_video_triangulation'] = var_save_video_triangulation.get()
         gui_options['save_images_refine'] = var_save_images_refine.get()
@@ -266,6 +268,7 @@ def select_folder_and_options(root):
     var_save_video_mp = tk.BooleanVar(value=False)
     var_use_gpu = tk.BooleanVar(value=False)
     var_triangulation = tk.BooleanVar(value=True)
+    var_triangulation_method = tk.StringVar(value=DEFAULT_TRIANGULATION_METHOD.title())
     var_save_images_triangulation = tk.BooleanVar(value=False)
     var_save_video_triangulation = tk.BooleanVar(value=False)
     var_save_images_refine = tk.BooleanVar(value=False)
@@ -399,6 +402,15 @@ def select_folder_and_options(root):
         variable=var_refine_calibration
     )
     chk_refine_calibration.grid(row=1, column=0, padx=5, pady=5, sticky="w")
+
+    method_options = ttk.Frame(frame_triangulation)
+    method_options.grid(row=1, column=1, padx=5, pady=5, sticky="w")
+    ttk.Label(method_options, text="Triangulation method").pack(side=tk.LEFT, padx=(0, 5))
+    ttk.Combobox(
+        method_options, textvariable=var_triangulation_method,
+        values=tuple(method.title() for method in TRIANGULATORS),
+        state="readonly", width=12,
+    ).pack(side=tk.LEFT)
 
     # All landmark low-frequency cutoff
     slider_all_lfc = tk.Scale(

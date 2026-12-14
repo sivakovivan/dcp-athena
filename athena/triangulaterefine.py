@@ -7,8 +7,7 @@ Pipeline (executed by ``main``):
     3. Undistort 2D points using camera intrinsics.
     4. Optionally refine camera extrinsics via bundle adjustment
        (``calibration_refine.refine_calibration``).
-    5. Triangulate to 3D via DLT with iterative reprojection-error camera
-       filtering (``_triangulate_with_filtering``).
+    5. Triangulate landmarks with the selected backend.
     6. Temporal smoothing with a Savitzky-Golay low-pass filter (``_smooth3d``).
     6. Reproject smoothed 3D landmarks back to each camera and save.
     7. Optionally triangulate HaMeR hand-mesh vertices.
@@ -24,6 +23,10 @@ import numpy as np
 from tqdm import tqdm
 from concurrent.futures import ThreadPoolExecutor
 from scipy.signal import savgol_filter
+from athena.algorithms import DEFAULT_TRIANGULATION_METHOD, TRIANGULATORS
+from athena.algorithms.shared.dlt import _triangulate_batch
+from athena.algorithms.shared.reprojection import _batch_reproject
+from athena.algorithms.stock import _triangulate_with_filtering
 from athena.labels2d import create_video, read_calibration
 from athena.visualization import (
     SKELETON_LINKS, BODY_LINKS, SKELETON_COLOURS_HEX, BODY_COLOURS_HEX,
@@ -86,178 +89,6 @@ def _undistort_points(points, matrix, dist):
     """
     points = points.reshape(-1, 1, 2)
     return cv.undistortPoints(points, matrix, dist)
-
-
-def _triangulate_batch(points_2d, cam_mats_extrinsic):
-    """
-    Batch-triangulate 2D points from multiple cameras to 3D via DLT + SVD.
-
-    Points are grouped by their camera-visibility bitmask so that all points
-    sharing the same set of visible cameras are triangulated in a single
-    vectorised SVD call.  All visible cameras contribute equally.
-
-    Parameters:
-        points_2d (np.ndarray): Undistorted normalised 2D points,
-            shape (ncams, npoints, 2).  NaN where the landmark is missing.
-        cam_mats_extrinsic (np.ndarray): Camera extrinsic matrices,
-            shape (ncams, 3, 4) or (ncams, 4, 4).
-
-    Returns:
-        np.ndarray: Triangulated 3D points, shape (npoints, 3).
-            NaN where fewer than 2 cameras observed the point.
-    """
-    ncams, npoints, _ = points_2d.shape
-    data3d = np.empty((npoints, 3))
-    data3d[:] = np.nan
-
-    # Build a visibility mask and group points by their camera-visibility pattern
-    good_mask = ~np.isnan(points_2d[:, :, 0])  # (ncams, npoints)
-
-    # Encode each point's visibility as a bitmask for fast grouping
-    patterns = np.zeros(npoints, dtype=np.int32)
-    for cam in range(ncams):
-        patterns += good_mask[cam].astype(np.int32) << cam
-
-    # Process each unique visibility pattern as a batch
-    for pat in np.unique(patterns):
-        ncams_pat = bin(pat).count('1')
-        if ncams_pat < 2:
-            continue
-
-        active_cams = [c for c in range(ncams) if (pat >> c) & 1]
-        point_indices = np.where(patterns == pat)[0]
-        npts_batch = len(point_indices)
-
-        mats = cam_mats_extrinsic[active_cams]  # (ncams_pat, 3or4, 4)
-        pts = points_2d[active_cams][:, point_indices, :]  # (ncams_pat, npts_batch, 2)
-
-        # Build the constraint matrix A for all points in this batch
-        A = np.zeros((npts_batch, ncams_pat * 2, 4))
-        for i in range(ncams_pat):
-            x = pts[i, :, 0]  # (npts_batch,)
-            y = pts[i, :, 1]
-            mat = mats[i]     # (3or4, 4) — use first 3 rows
-            A[:, 2 * i, :] = x[:, None] * mat[2][None, :] - mat[0][None, :]
-            A[:, 2 * i + 1, :] = y[:, None] * mat[2][None, :] - mat[1][None, :]
-
-        # Batch SVD
-        _, _, vh = np.linalg.svd(A, full_matrices=True)
-        p3d = vh[:, -1, :]
-        p3d = p3d[:, :3] / p3d[:, 3:4]
-
-        data3d[point_indices] = p3d
-
-    return data3d
-
-
-def _batch_reproject(points_3d, cam_mats_intrinsic, cam_mats_extrinsic):
-    """
-    Project 3D points back to 2D pixel coordinates for every camera (vectorized).
-
-    Parameters:
-        points_3d (np.ndarray): Shape (npoints, 3).
-        cam_mats_intrinsic (list or np.ndarray): Per-camera intrinsic matrices, each (3, 3).
-        cam_mats_extrinsic (np.ndarray): Shape (ncams, 3or4, 4).
-
-    Returns:
-        np.ndarray: Projected 2D pixel coordinates, shape (ncams, npoints, 2).
-            NaN where the input 3D point is NaN.
-    """
-    ncams = len(cam_mats_intrinsic)
-    npoints = points_3d.shape[0]
-    result = np.full((ncams, npoints, 2), np.nan)
-
-    # Identify valid (non-NaN) 3D points
-    valid = ~np.isnan(points_3d[:, 0])
-    if not np.any(valid):
-        return result
-
-    pts_valid = points_3d[valid]                                     # (N, 3)
-    pts_h = np.hstack([pts_valid, np.ones((pts_valid.shape[0], 1))]) # (N, 4)
-
-    for cam in range(ncams):
-        E = cam_mats_extrinsic[cam][:3]          # (3, 4)
-        K = np.asarray(cam_mats_intrinsic[cam])   # (3, 3)
-        proj = K @ E                               # (3, 4)
-        img_h = (proj @ pts_h.T)                   # (3, N)
-        # Guard against divide-by-zero (points at or behind camera plane)
-        z = img_h[2:3]
-        z[z == 0] = 1e-12
-        uv = img_h[:2] / z                        # (2, N)
-        result[cam, valid, :] = uv.T
-
-    return result
-
-
-def _triangulate_with_filtering(points_2d_undist, points_2d_px,
-                                cam_mats_extrinsic, cam_mats_intrinsic,
-                                reproj_threshold=15.0, min_cams=2,
-                                max_iterations=3):
-    """
-    DLT triangulation with iterative reprojection-error camera filtering.
-
-    For each point the algorithm:
-      1. Triangulates using all visible cameras (equal-weight DLT).
-      2. Reprojects the 3D result back to every camera's pixel space.
-      3. If the worst camera's reprojection error exceeds *reproj_threshold* and
-         more than *min_cams* cameras remain, that camera is masked out and the
-         point is re-triangulated.
-      4. Steps 2–3 repeat for up to *max_iterations*.
-
-    Parameters:
-        points_2d_undist (np.ndarray): Undistorted normalised 2D coords, (ncams, npoints, 2).
-        points_2d_px (np.ndarray): Original pixel 2D coords, (ncams, npoints, 2).
-            Used for reprojection error computation.  NaN where missing.
-        cam_mats_extrinsic (np.ndarray): (ncams, 3or4, 4).
-        cam_mats_intrinsic (list): Per-camera (3, 3) intrinsic matrices.
-        reproj_threshold (float): Pixel-space error threshold to reject a camera.
-        min_cams (int): Never reduce below this many cameras per point.
-        max_iterations (int): Maximum filtering passes.
-
-    Returns:
-        np.ndarray: Triangulated 3D points, shape (npoints, 3).
-    """
-    ncams, npoints, _ = points_2d_undist.shape
-
-    # Working copy — we will NaN-out rejected cameras per point
-    undist_work = points_2d_undist.copy()
-
-    # Initial triangulation
-    data3d = _triangulate_batch(undist_work, cam_mats_extrinsic)
-
-    for _iteration in range(max_iterations):
-        # Reproject to pixel space
-        reproj = _batch_reproject(data3d, cam_mats_intrinsic, cam_mats_extrinsic)  # (ncams, npoints, 2)
-
-        # Compute per-camera per-point Euclidean error against original pixel coords
-        err = np.sqrt(np.nansum((reproj - points_2d_px) ** 2, axis=2))  # (ncams, npoints)
-
-        # Determine which cameras are still active (not NaN) per point
-        active = ~np.isnan(undist_work[:, :, 0])  # (ncams, npoints)
-        n_active = active.astype(int).sum(axis=0)  # (npoints,)
-
-        # For each point find the worst camera
-        err_masked = err.copy()
-        err_masked[~active] = -1  # ignore inactive cameras
-        worst_cam = np.argmax(err_masked, axis=0)  # (npoints,)
-        worst_err = err_masked[worst_cam, np.arange(npoints)]
-
-        # Points to update: worst error exceeds threshold AND we can still drop a camera
-        needs_update = (worst_err > reproj_threshold) & (n_active > min_cams) & ~np.isnan(data3d[:, 0])
-
-        if not np.any(needs_update):
-            break
-
-        # Mask out the worst camera for each affected point
-        update_indices = np.where(needs_update)[0]
-        for idx in update_indices:
-            cam_to_remove = worst_cam[idx]
-            undist_work[cam_to_remove, idx, :] = np.nan
-
-        # Re-triangulate affected points
-        data3d = _triangulate_batch(undist_work, cam_mats_extrinsic)
-
-    return data3d
 
 
 # ---------------------------------------------------------------------------
@@ -1005,6 +836,10 @@ def main(gui_options_json):
             trial folders, and processing flags.
     """
     gui_options = json.loads(gui_options_json)
+    method = gui_options.get('triangulation_method', DEFAULT_TRIANGULATION_METHOD)
+    triangulate = TRIANGULATORS.get(method)
+    if triangulate is None:
+        raise ValueError(f"Unknown triangulation method: {method!r}")
 
     # Set directories
     idfolders = gui_options['idfolders']
@@ -1160,13 +995,9 @@ def main(gui_options_json):
                 np.array([0, 0, 0, 0, 0])
             ).reshape(len(data_2d[cam]), 2)
 
-        # DLT triangulation with iterative reprojection-error camera filtering.
-        # Threshold of 30px catches genuine outlier cameras while leaving normal
-        # MediaPipe detection noise (up to ~15px) untouched.
-        data3d = _triangulate_with_filtering(
+        data3d = triangulate(
             data_2d_undistort, data_2d_px,
             cam_mats_extrinsic, cam_mats_intrinsic,
-            reproj_threshold=30.0, min_cams=2
         )
 
         # Reshape to frames x landmarks x 3
