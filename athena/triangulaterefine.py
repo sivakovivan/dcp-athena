@@ -860,18 +860,39 @@ def main(gui_options_json):
     outdir_images_refined = os.path.join(main_folder, 'imagesrefined')
     outdir_video = os.path.join(main_folder, 'videos_processed')
     outdir_landmarks = os.path.join(main_folder, 'landmarks')
+    is_stock = method == DEFAULT_TRIANGULATION_METHOD
+    if not is_stock:
+        # Keep the stock video directory reserved for recordings used by athena-montage.
+        outdir_images_refined = f'{outdir_images_refined}_{method}'
+        outdir_video = f'{outdir_video}_{method}'
     os.makedirs(outdir_images_refined, exist_ok=True)
     os.makedirs(outdir_video, exist_ok=True)
 
     for trial in tqdm(trials):
         trialname = os.path.basename(trial)
         print(f"Processing trial: {trialname}")
+        vidnames = sorted(glob.glob(os.path.join(main_folder, 'videos', trialname, '*.avi')) + glob.glob(os.path.join(main_folder, 'videos', trialname, '*.mp4')))
+        backend_options = {}
+        if not is_stock:
+            if len(vidnames) != ncams:
+                raise ValueError(f"{trialname}: expected {ncams} camera videos, found {len(vidnames)}.")
+            image_sizes = []
+            for video in vidnames:
+                with av.open(video) as container:
+                    stream = container.streams.video[0].codec_context
+                    image_sizes.append((stream.width, stream.height))
+            backend_options['image_sizes'] = image_sizes
 
         # Load keypoint data
         data_2d_right = []
         data_2d_left = []
         data_2d_body = []
         landmarkfiles = sorted([d for d in glob.glob(trial + '/*') if os.path.isdir(d)])
+        if not is_stock:
+            # ATHENA numbers detection folders in video order: cam10 follows cam9.
+            camera_dirs = [os.path.join(trial, f'cam{cam}') for cam in range(ncams)]
+            if all(os.path.isdir(path) for path in camera_dirs):
+                landmarkfiles = camera_dirs
         for cam in range(ncams):
             data_2d_right.append(np.load(glob.glob(landmarkfiles[cam] + '/*2Dlandmarks_right.npy')[0]).astype(float))
             data_2d_left.append(np.load(glob.glob(landmarkfiles[cam] + '/*2Dlandmarks_left.npy')[0]).astype(float))
@@ -997,7 +1018,7 @@ def main(gui_options_json):
 
         data3d = triangulate(
             data_2d_undistort, data_2d_px,
-            cam_mats_extrinsic, cam_mats_intrinsic,
+            cam_mats_extrinsic, cam_mats_intrinsic, **backend_options,
         )
 
         # Reshape to frames x landmarks x 3
@@ -1005,8 +1026,10 @@ def main(gui_options_json):
 
         # Diagnostic: check 3D data range
         valid_3d = ~np.isnan(data3d[:, :, 0])
-        print(f'  Triangulated: {np.sum(valid_3d)}/{valid_3d.size} valid 3D points, '
-              f'range=[{np.nanmin(data3d):.3f}, {np.nanmax(data3d):.3f}]')
+        print(
+            f'  Triangulated: {np.sum(valid_3d)}/{valid_3d.size} valid 3D points'
+            + (f', range=[{np.nanmin(data3d):.3f}, {np.nanmax(data3d):.3f}]' if np.any(valid_3d) else '')
+        )
         if nlandmarks > 75:
             valid_face = ~np.isnan(data3d[:, 75:, 0])
             print(f'  Face landmarks: {np.sum(valid_face)}/{valid_face.size} valid 3D points')
@@ -1020,7 +1043,6 @@ def main(gui_options_json):
             data3d = _anchor_face_to_head(data3d)
 
         # Get FPS from video
-        vidnames = sorted(glob.glob(os.path.join(main_folder, 'videos', trialname, '*.avi')) + glob.glob(os.path.join(main_folder, 'videos', trialname, '*.mp4')))
         container = av.open(vidnames[0])
         video_stream = container.streams.video[0]
         if video_stream.average_rate is not None and video_stream.average_rate.denominator != 0:
@@ -1049,9 +1071,10 @@ def main(gui_options_json):
         data_2d_new = data_2d_new.reshape((ncams, int(len(data3d) / nlandmarks), nlandmarks, 2))
 
         # Save refined 2D and 3D landmarks
-        np.save(os.path.join(outdir_landmarks, trialname, f'{trialname}_2Dlandmarksrefined'), data_2d_new)
+        output_stem = trialname if is_stock else f'{trialname}_{method}'
+        np.save(os.path.join(outdir_landmarks, trialname, f'{output_stem}_2Dlandmarksrefined'), data_2d_new)
         data3d = data3d.reshape((int(len(data3d) / nlandmarks), nlandmarks, 3))
-        np.save(os.path.join(outdir_landmarks, trialname, f'{trialname}_3Dlandmarks'), data3d)
+        np.save(os.path.join(outdir_landmarks, trialname, f'{output_stem}_3Dlandmarks'), data3d)
 
         # Output directories for the trial (visualization)
         outdir_video_trialfolder = os.path.join(outdir_video, trialname)

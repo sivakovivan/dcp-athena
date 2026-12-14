@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import importlib.resources as resources
 import toml
-from athena.algorithms import DEFAULT_TRIANGULATION_METHOD, TRIANGULATORS
+from athena.algorithms import DEFAULT_TRIANGULATION_METHOD, TRIANGULATION_LABELS
 
 package_name = 'athena'
 
@@ -19,6 +19,7 @@ def select_folder_and_options(root):
     idfolders = []       # List of selected recording folders
     main_folder = None   # Path to the main folder
     num_cameras = 0      # Number of cameras determined from calibration files
+    method_by_label = {label: method for method, label in TRIANGULATION_LABELS.items()}
 
     def select_folder():
         """
@@ -137,7 +138,7 @@ def select_folder_and_options(root):
         gui_options['hand_confidence'] = slider_handconf.get()
         gui_options['pose_confidence'] = slider_poseconf.get()
         gui_options['run_triangulation'] = var_triangulation.get()
-        gui_options['triangulation_method'] = var_triangulation_method.get().lower()
+        gui_options['triangulation_method'] = method_by_label[var_triangulation_method.get()]
         gui_options['save_images_triangulation'] = var_save_images_triangulation.get()
         gui_options['save_video_triangulation'] = var_save_video_triangulation.get()
         gui_options['save_images_refine'] = var_save_images_refine.get()
@@ -268,7 +269,7 @@ def select_folder_and_options(root):
     var_save_video_mp = tk.BooleanVar(value=False)
     var_use_gpu = tk.BooleanVar(value=False)
     var_triangulation = tk.BooleanVar(value=True)
-    var_triangulation_method = tk.StringVar(value=DEFAULT_TRIANGULATION_METHOD.title())
+    var_triangulation_method = tk.StringVar(value=TRIANGULATION_LABELS[DEFAULT_TRIANGULATION_METHOD])
     var_save_images_triangulation = tk.BooleanVar(value=False)
     var_save_video_triangulation = tk.BooleanVar(value=False)
     var_save_images_refine = tk.BooleanVar(value=False)
@@ -408,7 +409,7 @@ def select_folder_and_options(root):
     ttk.Label(method_options, text="Triangulation method").pack(side=tk.LEFT, padx=(0, 5))
     ttk.Combobox(
         method_options, textvariable=var_triangulation_method,
-        values=tuple(method.title() for method in TRIANGULATORS),
+        values=tuple(method_by_label),
         state="readonly", width=12,
     ).pack(side=tk.LEFT)
 
